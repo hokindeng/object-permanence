@@ -7,11 +7,12 @@ PWM-WROP fine-tune) and trains and samples on Neuron. `configs/wrop.yaml` is the
 ## 1. Machine
 
 One trn2 instance (trn2.3xlarge for inference and small experiments, trn2.48xlarge for 36-layer training) on the
-**Neuron SDK 2.33 DLAMI** (*Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.33.0*, multi-framework). It ships the
+**Neuron SDK 2.34 DLAMI** (*Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0*, multi-framework). It ships the
 public release of the native-PyTorch runtime pwm needs (`device="neuron"`, `torch.compile(backend="neuron")`) as a
-ready venv, `/opt/aws_neuronx_venv_torch_neuronx_2_14_0`: torch 2.14.0, torch-neuronx 2.14.3, neuronx-cc 2.28,
-nki 0.7.0, host driver 2.31.7.0. pwm runs in that venv directly; no container is involved. Download the weights,
-install the pwm dependencies into the venv and check the host:
+ready venv, `/opt/aws_neuronx_venv_torch_neuronx_2_14_3_1`: torch 2.14.0, torch-neuronx 2.14.3.1, neuronx-cc 2.29,
+nki 0.8.0, host driver 2.32.6.0. The SDK 2.33 DLAMI works too (`/opt/aws_neuronx_venv_torch_neuronx_2_14_0`:
+torch-neuronx 2.14.3, neuronx-cc 2.28, nki 0.7.0, driver 2.31.7.0). pwm runs in the venv directly; no container
+is involved. Download the weights, install the pwm dependencies into the venv and check the host:
 
 ```bash
 git clone https://github.com/hokindeng/object-permanence && cd object-permanence
@@ -21,14 +22,16 @@ bash pwm/launch.sh pip pwm          # install the pwm dependencies into the DLAM
 bash pwm/launch.sh preflight        # read-only checks: driver, devices, venv, cache, weights, box idle
 ```
 
-`launch.sh` finds the venv on its own (`PWM_VENV` overrides the path). `pip` installs from PyPI with
-torch / torch-neuronx / neuronx-cc / nki / numpy pinned to the venv's own versions, and fails if any of them
-changed or torchvision appeared. The commands below use the same paths in every mode: on first use `launch.sh`
+`launch.sh` finds the venv on its own, the 2.34 one first, then the 2.33 one (`PWM_VENV` overrides the path).
+`pip` installs from PyPI with torch / torch-neuronx / neuronx-cc / nki / numpy pinned to the venv's own versions,
+and fails if any of them changed or torchvision appeared. The commands below use the same paths in every mode: on first use `launch.sh`
 links `/repo` → this repository, `/weights` → `$HOME/weights`, `/out` → `$HOME/out` and `/neff_cache` →
 `$HOME/neff_cache` (`sudo ln -s`, once; the host paths are overridable by environment variables).
 `bash pwm/launch.sh pwm -- <cmd>` runs `<cmd>` with the venv first on `PATH` and the runtime environment set,
-and tees the log to `~/out/pwm/<UTC>.log`; `DETACH=1` runs it in the background. `DKMS_REQUIRED` (default
-2.31.7.0, the 2.33 DLAMI's driver) is the driver version `preflight` insists on.
+and tees the log to `~/out/pwm/<UTC>.log`; `DETACH=1` runs it in the background. `DKMS_REQUIRED` is the driver
+version `preflight` insists on; it defaults to the driver of the DLAMI the venv came from (2.32.6.0 for 2.34,
+2.31.7.0 for 2.33). On 2.34 `TORCH_NEURONX_ENABLE_STREAMS` already defaults to 1 and
+`TORCH_NEURONX_ENABLE_HOST_CC=1` (set by `launch.sh`) is optional: training without it is about 3% slower.
 
 **Container mode.** Setting `PWM_IMAGE=<registry>/<image>@sha256:<digest>` to a Neuron Deep Learning Container
 whose PyTorch runs natively on Trainium (`torch_neuronx` ≥ 2.11.3) runs everything inside a persistent container
@@ -143,6 +146,25 @@ same command again (`resumed from step 20`, nothing re-run) → `infer --weights
 steps in 28 s, the continuation shows the hidden objects reappearing in place) → `consolidate --step 20`. The
 four defects that run found are fixed in the commits after `1bc9889`.
 
+### Neuron SDK 2.34 DLAMI (venv mode), 36 layers on 64 ranks
+
+2026-12-16, trn2.48xlarge, *Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0 20261203*, its
+`/opt/aws_neuronx_venv_torch_neuronx_2_14_3_1` venv (torch 2.14.0, torch-neuronx 2.14.3.1, neuronx-cc 2.29, nki
+0.8.0), driver 2.32.6.0, no container, this repository at `0ff12dd`. The `wrop.yaml` recipe unchanged (36 layers,
+tp4 × fsdp16 = 64 ranks, 320×192, sdpa) except `save_every: 10`, on 24 clips from the published benchmark.
+`launch.sh` at `0ff12dd` needed `PWM_VENV` and `DKMS_REQUIRED` set, and `</dev/null` on the `DETACH=1` launch;
+the current `launch.sh` needs none of them.
+
+| step | result |
+|---|---|
+| bridge → `encode` | 24 clips (`320x192`, latent_t 30) |
+| `train wrop.yaml`, 20 steps, saves at 10 and 20 | loss 0.01657 → 0.00756, `gnorm_spread` 0 (3e-08 on step 1), no skips; **2.092 s/step** (median of 21 steady steps), **14,746 tok/s**; first step 93.6 s (compile) |
+| same command to step 26 | `resumed from step 20`, steps 21–26, loss 0.00621 at step 26 |
+| `consolidate --step 26` | 802 tensors (504 sharded, 298 replicated) to the diffusers layout |
+| `parallel.compile: true` vs `--no-compile`, 12 steps | **2.153** vs **4.812** s/step (median of steps 3–12, step 7 excluded as a new sigma bucket): compile is **2.24x** faster |
+
+These are 26 steps on an idle node cycling 24 cached clips, not a production run with a loaded data pipeline.
+
 ### Neuron SDK 2.33 DLAMI (venv mode)
 
 2026-10-20, trn2.3xlarge, *Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.33.0 20261020*, its
@@ -161,8 +183,7 @@ the nki_flash fixes (#4). Inference configs are the 4-core variants `example.yam
 | `bench`, `parallel.compile: true` vs `false` | **0.248** vs **0.369** s/step (median of 2 runs, 5 warmup + 8 timed): compile is **1.48x** faster |
 | `bench`, `attention_backend: sdpa` vs `nki_flash` | 0.248 vs **0.244** s/step (1.6% faster), matching the parity expected at this length |
 
-**Not yet measured on 2.33:** the 36-layer tp4 × fsdp16 recipe on a trn2.48xlarge (`train wrop.yaml`, the
-64-rank `bench` numbers below).
+**Not measured on 2.33:** the 36-layer tp4 × fsdp16 recipe on a trn2.48xlarge (measured on 2.34, above).
 
 ## Performance notes
 
