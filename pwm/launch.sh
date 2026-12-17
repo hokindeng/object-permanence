@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # launch.sh — run pwm on one trn2 box (trn2.48xlarge or trn2.3xlarge), either directly in the Neuron SDK
-# 2.33 DLAMI's torch-neuronx venv (default when present) or in a persistent Neuron DLC container.
+# 2.34 / 2.33 DLAMI's torch-neuronx venv (default when present) or in a persistent Neuron DLC container.
 #
 # The pwm CLI reads tp/fsdp from the YAML and re-execs itself under torchrun, so this script never
 # passes rank/mesh flags.
@@ -17,8 +17,8 @@
 #   OUT_HOST    $HOME/out                -> /out          logs, checkpoints, samples
 #   NEFF_HOST   $HOME/neff_cache         -> /neff_cache   TORCH_NEURONX_NEFF_CACHE_DIR (persists across containers)
 # Runtime, one of:
-#   venv mode (default on an SDK 2.33 DLAMI): PWM_VENV=/opt/aws_neuronx_venv_torch_neuronx_2_14_0 (torch 2.14,
-#     torch-neuronx 2.14.3). No Docker. The container paths above become host symlinks (sudo once) so every
+#   venv mode (default on an SDK 2.34 / 2.33 DLAMI): PWM_VENV, default the newest DLAMI venv present --
+#     /opt/aws_neuronx_venv_torch_neuronx_2_14_3_1 (SDK 2.34), then .../torch_neuronx_2_14_0 (SDK 2.33). No Docker. The container paths above become host symlinks (sudo once) so every
 #     command and config path in the README works unchanged; <name> is just the log directory.
 #   container mode: PWM_IMAGE=<image> — a Neuron Deep Learning Container whose PyTorch runs natively on
 #     Trainium (torch_neuronx >= 2.11.3 with device="neuron" and torch.compile(backend="neuron")), pulled by
@@ -32,21 +32,28 @@
 # backend binds one logical core per torchrun rank; setting either makes 64 ranks fight over cores.
 set -euo pipefail
 
-PWM_VENV_DEFAULT=/opt/aws_neuronx_venv_torch_neuronx_2_14_0   # Neuron SDK 2.33 DLAMI
+# DLAMI torch-neuronx venvs, newest first. The first one present is the default.
+PWM_VENVS=(/opt/aws_neuronx_venv_torch_neuronx_2_14_3_1    # Neuron SDK 2.34 DLAMI
+           /opt/aws_neuronx_venv_torch_neuronx_2_14_0)     # Neuron SDK 2.33 DLAMI
 if [ -n "${PWM_IMAGE:-}" ]; then
   MODE=container
-elif [ -n "${PWM_VENV:-}" ] || [ -x "$PWM_VENV_DEFAULT/bin/python" ]; then
-  MODE=venv; PWM_VENV="${PWM_VENV:-$PWM_VENV_DEFAULT}"
 else
-  echo "set PWM_VENV (Neuron SDK 2.33 DLAMI: $PWM_VENV_DEFAULT) or PWM_IMAGE (see header)" >&2; exit 2
+  if [ -z "${PWM_VENV:-}" ]; then
+    for v in "${PWM_VENVS[@]}"; do [ -x "$v/bin/python" ] && { PWM_VENV="$v"; break; }; done
+  fi
+  [ -n "${PWM_VENV:-}" ] || { echo "set PWM_VENV (Neuron SDK DLAMI: one of ${PWM_VENVS[*]}) or PWM_IMAGE (see header)" >&2; exit 2; }
+  MODE=venv
 fi
 DIGEST="${PWM_IMAGE:-}"
 # Host driver the runtime expects. This is PAIRED WITH THE RUNTIME, not fixed:
+#   SDK 2.34 DLAMI venv (torch-neuronx 2.14.3.1): 2.32.6.0 -- what that DLAMI ships
 #   SDK 2.33 DLAMI venv (torch 2.14): 2.31.7.0 -- what that DLAMI ships
 #   Beta 3 container (torch 2.11):    2.28.0.0 -- 2.29+ cannot DMA the Q7 pooling ucode through its firmware
 #   Beta 5/6 containers (torch 2.12/2.13): 2.30.2.0 (SDK 2.32 DLAMI 20260818)
 # Override to match yours.
-if [ "$MODE" = venv ]; then DKMS_REQUIRED="${DKMS_REQUIRED:-2.31.7.0}"; else DKMS_REQUIRED="${DKMS_REQUIRED:-2.30.2.0}"; fi
+if [ "$MODE" = venv ]; then
+  case "$PWM_VENV" in *_2_14_0) DKMS_REQUIRED="${DKMS_REQUIRED:-2.31.7.0}" ;; *) DKMS_REQUIRED="${DKMS_REQUIRED:-2.32.6.0}" ;; esac
+else DKMS_REQUIRED="${DKMS_REQUIRED:-2.30.2.0}"; fi
 # Python to run. Venv mode: the DLAMI venv. Container mode: the DLC's native-torch venv (bare `python` can mix
 # interpreters) -- Beta 3/4 at /opt/torch-neuronx/.venv/bin, Beta 5/6 at /usr/local/bin; unset = autodetect
 # from the image (detect_venv), or pin VENV.
@@ -394,7 +401,10 @@ run_cmd_venv() {
     venv_env; cd /repo
     echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] launch: $*" | tee -a "$logf"
     if [ "${DETACH:-0}" = 1 ]; then
-      nohup bash -c 'set -o pipefail; "$@" 2>&1 | tee -a "'"$logf"'"; echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] exit ${PIPESTATUS[0]}" | tee -a "'"$logf"'"' bash "$@" >/dev/null 2>&1 &
+      # Started over ssh (`ssh host 'DETACH=1 bash pwm/launch.sh ...'`), the child bash counts as an ssh
+      # shell (ssh stdin / SSH_CLIENT) and sources ~/.bashrc, and the DLAMI's ~/.bashrc resets PATH: venv and
+      # compile shim gone -> `python: command not found`, exit 127. Detach stdin and restore PATH inside.
+      PWM_PATH="$PATH" nohup bash -c 'export PATH="$PWM_PATH"; set -o pipefail; "$@" 2>&1 | tee -a "'"$logf"'"; echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] exit ${PIPESTATUS[0]}" | tee -a "'"$logf"'"' bash "$@" </dev/null >/dev/null 2>&1 &
       echo "detached (pid $!). tail: tail -f $logf   stop: pkill -f torch.distributed.run"
     else
       set -o pipefail; "$@" 2>&1 | tee -a "$logf"; rc=${PIPESTATUS[0]}
